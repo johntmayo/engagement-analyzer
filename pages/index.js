@@ -1,11 +1,17 @@
 import { useState, useCallback, useMemo, useEffect } from 'react';
 import Head from 'next/head';
+import { useToast } from '../lib/toast';
 import {
   getToken, getAllUsers, chunkDateRange,
   fetchMeetingsInRange, fetchParticipants,
   aggregate, exportCSV, parseHistoricalCSVs, sleep, DELAY_MS,
   saveLibrary, loadLibrary, clearLibrary, mergeSessions, storeZoomSessions,
 } from '../lib/zoom';
+import {
+  ENGAGEMENT_SCORE_VERSION,
+  ENGAGEMENT_WINDOW_WEEKS,
+  ENGAGEMENT_RISK_WINDOW_WEEKS,
+} from '../lib/engagement-score';
 
 const MEETING_CLASSIFICATIONS = [
   ['unclassified', 'Unclassified'],
@@ -18,21 +24,160 @@ const MEETING_CLASSIFICATIONS = [
   ['test_exclude', 'Test or exclude'],
 ];
 
+// Plain-language description of how each meeting type feeds (or does not feed)
+// a captain's engagement signals. Kept in sync with the project taxonomy.
+const CLASSIFICATION_GUIDE = [
+  ['captain', 'Captain meeting', 'Broad coordination. Eligible sessions can count toward zone-aware attendance rates.'],
+  ['working_group', 'Working group', 'Optional, issue-focused. Attending is a positive signal; missing it is never negative.'],
+  ['captain_support', 'Captain support / coaching', 'One-to-one help. Counts as a positive interaction, with no attendance denominator.'],
+  ['onboarding', 'Onboarding', 'Pre-captain milestone. Unmatched people stay “prospective” and rematch once they join the roster.'],
+  ['community', 'Community / neighborhood', 'Guests are expected. A captain hosting one of these is a strong leadership signal.'],
+  ['internal', 'Internal / staff', 'Operations and staff sessions. No automatic captain engagement implication.'],
+  ['test_exclude', 'Test / exclude', 'Carries no engagement signal at all.'],
+  ['unclassified', 'Unclassified', 'Produces no scoring until an organizer classifies it.'],
+];
+
+const ENGAGEMENT_SOURCES = [
+  ['zoom', 'Zoom', 'Attending or hosting a classified meeting.'],
+  ['gmail', 'Gmail', 'A captain emailing an org mailbox, or the org emailing them.'],
+  ['dashboard', 'Dashboard', 'Signing in to the Zone Dashboard.'],
+  ['airtable', 'Airtable', 'An organizer-recorded interaction on the roster.'],
+];
+
+// ─── CSV EXPORT HELPERS ─────────────────────────────────────────────────────────
+
+function csvEscape(value) {
+  const text = String(value ?? '');
+  return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function downloadTextFile(filename, text, mime = 'text/csv') {
+  const blob = new Blob([text], { type: `${mime};charset=utf-8;` });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function ScoringMethodology() {
+  return (
+    <section className="scoring-methodology" aria-labelledby="scoring-methodology-title">
+      <div className="methodology-heading">
+        <div className="section-kicker">Transparent by design</div>
+        <h2 id="scoring-methodology-title">How engagement scores are built</h2>
+        <p>
+          Every signal names its source and its reason, and nothing here is a black box.
+          The score below is the versioned <code>{ENGAGEMENT_SCORE_VERSION}</code> indicator —
+          it is intentionally replaceable, it never penalizes a captain for being absent from
+          an optional channel, and every point stays auditable in each captain profile under
+          <strong> “Why these points?”</strong>.
+        </p>
+      </div>
+
+      <div className="methodology-grid">
+        <article className="methodology-card">
+          <h3>The rolling {ENGAGEMENT_WINDOW_WEEKS}-week signal</h3>
+          <ul>
+            <li>
+              <strong>+1 point</strong> for any week with at least one observed activity,
+              no matter how many events happened that week.
+            </li>
+            <li>
+              <strong>+2 points</strong> for a week that includes credited captain hosting —
+              leadership is weighted more heavily.
+            </li>
+            <li>
+              The window is the current week plus the previous {ENGAGEMENT_WINDOW_WEEKS - 1},
+              so the most a captain can hold is <strong>{ENGAGEMENT_WINDOW_WEEKS * 2} points</strong>.
+            </li>
+          </ul>
+        </article>
+
+        <article className="methodology-card">
+          <h3>Engagement status</h3>
+          <p className="methodology-sub">
+            Based only on the latest {ENGAGEMENT_RISK_WINDOW_WEEKS} weeks:
+          </p>
+          <ul className="status-legend">
+            <li>
+              <span className="engagement-risk recently_active">Recently active</span>
+              <span>2 or more active weeks</span>
+            </li>
+            <li>
+              <span className="engagement-risk needs_attention">Needs attention</span>
+              <span>exactly 1 active week</span>
+            </li>
+            <li>
+              <span className="engagement-risk at_risk">At risk</span>
+              <span>no active weeks</span>
+            </li>
+          </ul>
+        </article>
+
+        <article className="methodology-card">
+          <h3>Trend</h3>
+          <p>
+            We compare points in the latest 4 weeks against the preceding 4 weeks:
+          </p>
+          <ul className="status-legend">
+            <li><span className="engagement-trend increasing">↑ Increasing</span><span>recent &gt; prior</span></li>
+            <li><span className="engagement-trend decreasing">↓ Decreasing</span><span>recent &lt; prior</span></li>
+            <li><span className="engagement-trend">→ Steady</span><span>recent = prior</span></li>
+            <li><span className="engagement-trend no_recent_activity">— No recent activity</span><span>both are zero</span></li>
+          </ul>
+        </article>
+
+        <article className="methodology-card">
+          <h3>What counts as activity</h3>
+          <p className="methodology-sub">Any one of these makes a week active:</p>
+          <ul className="source-legend">
+            {ENGAGEMENT_SOURCES.map(([key, label, detail]) => (
+              <li key={key}>
+                <span className={`score-source ${key}`}>{label}</span>
+                <span>{detail}</span>
+              </li>
+            ))}
+          </ul>
+        </article>
+      </div>
+
+      <div className="taxonomy-block">
+        <h3>What each meeting type means for scoring</h3>
+        <table className="taxonomy-table">
+          <thead>
+            <tr>
+              <th scope="col">Meeting type</th>
+              <th scope="col">How it affects a captain’s signals</th>
+            </tr>
+          </thead>
+          <tbody>
+            {CLASSIFICATION_GUIDE.map(([key, label, description]) => (
+              <tr key={key}>
+                <th scope="row">
+                  <span className={`meeting-type ${key}`}>{label}</span>
+                </th>
+                <td>{description}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
 // ─── SMALL COMPONENTS ─────────────────────────────────────────────────────────
 
 function StatCard({ label, value, sub, accent = '#00c2a8' }) {
   return (
-    <div style={{
-      background: '#111c24', border: '1px solid #1e2f3d',
-      borderRadius: 12, padding: '20px 24px', borderTop: `3px solid ${accent}`,
-    }}>
-      <div style={{ fontSize: 28, fontWeight: 700, color: '#e8f4f0', fontFamily: "'DM Mono', monospace" }}>
-        {value}
-      </div>
-      <div style={{ fontSize: 11, color: '#8fa3b1', marginTop: 4, textTransform: 'uppercase', letterSpacing: '0.08em' }}>
-        {label}
-      </div>
-      {sub && <div style={{ fontSize: 11, color: '#556677', marginTop: 2 }}>{sub}</div>}
+    <div className="stat-card" style={{ '--stat-accent': accent }}>
+      <div className="stat-card-value">{value}</div>
+      <div className="stat-card-label">{label}</div>
+      {sub && <div className="stat-card-sub">{sub}</div>}
     </div>
   );
 }
@@ -80,7 +225,7 @@ function SessionRow({ session, index }) {
         <div style={{ fontSize: 13, color: '#00c2a8', fontFamily: "'DM Mono', monospace", flexShrink: 0 }}>
           {session.participants.length} attended
         </div>
-        <div style={{ color: '#2a3d4d', fontSize: 11 }}>{open ? '▲' : '▼'}</div>
+        <div style={{ color: '#5b7482', fontSize: 11 }}>{open ? '▲' : '▼'}</div>
       </div>
       {open && (
         <div style={{ padding: '0 20px 14px 130px' }}>
@@ -91,7 +236,7 @@ function SessionRow({ session, index }) {
                 padding: '3px 9px', fontSize: 12, color: '#8fa3b1',
               }} title={p.email || 'No email'}>
                 {p.name}
-                <span style={{ color: '#2a3d4d', marginLeft: 5 }}>
+                <span style={{ color: '#5b7482', marginLeft: 5 }}>
                   {Math.round((p.duration || 0) / 60)}m
                 </span>
               </span>
@@ -317,6 +462,7 @@ function EngagementScorePanel({ engagement }) {
 }
 
 function CaptainDirectory() {
+  const pushToast = useToast();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
@@ -364,8 +510,10 @@ function CaptainDirectory() {
       if (!response.ok) throw new Error(body.error || 'Airtable sync failed.');
       await loadRoster();
       window.dispatchEvent(new Event('engagement-data-updated'));
+      pushToast('Airtable roster synced.', 'success');
     } catch (e) {
       setError(e.message);
+      pushToast(e.message, 'error');
     } finally {
       setSyncing(false);
     }
@@ -380,8 +528,10 @@ function CaptainDirectory() {
       if (!response.ok) throw new Error(body.error || 'Dashboard access sync failed.');
       await loadRoster();
       window.dispatchEvent(new Event('engagement-data-updated'));
+      pushToast('Dashboard access synced.', 'success');
     } catch (e) {
       setError(e.message);
+      pushToast(e.message, 'error');
     } finally {
       setSyncingDashboard(false);
     }
@@ -396,11 +546,23 @@ function CaptainDirectory() {
       if (!response.ok) throw new Error(body.error || 'Gmail sync failed.');
       await loadRoster();
       window.dispatchEvent(new Event('engagement-data-updated'));
+      pushToast('Gmail activity synced.', 'success');
     } catch (e) {
       setError(e.message);
+      pushToast(e.message, 'error');
     } finally {
       setSyncingGmail(false);
     }
+  };
+
+  const anySyncing = syncing || syncingDashboard || syncingGmail;
+
+  const syncAll = async () => {
+    // Run every source in sequence so organizers can refresh with one click.
+    await syncRoster();
+    await syncDashboard();
+    await syncGmail();
+    pushToast('All sources synced.', 'success');
   };
 
   const issuesByCaptain = useMemo(() => {
@@ -480,6 +642,41 @@ function CaptainDirectory() {
     ? new Date(data.latestSync.synced_at).toLocaleString()
     : 'Not synchronized';
 
+  const exportCaptains = () => {
+    const headers = [
+      'Name', 'Email', 'Zone', 'Engagement points', 'Active weeks', 'Status',
+      'Trend', 'Last activity', 'Captain meetings attended',
+      'Eligible attendance rate', 'Working-group participations',
+      'Captain-support interactions', 'Mailbox interactions',
+      'Last dashboard login', 'Resident ID', 'Phone',
+    ];
+    const rows = filteredCaptains.map((captain) => [
+      captain.full_name || '',
+      captain.email || captain.dashboard_gmail || '',
+      captain.zones || '',
+      captain.engagement?.points ?? 0,
+      captain.engagement?.activeWeeks ?? 0,
+      RISK_LABELS[captain.engagement?.risk] || '',
+      (TREND_LABELS[captain.engagement?.trend?.direction] || '').replace(/^\S+\s/, ''),
+      captain.engagement?.lastActivityAt || '',
+      captain.zoom?.captainMeetingsAttended ?? 0,
+      captain.zoom?.captainMeetingAttendanceRate == null
+        ? ''
+        : `${Math.round(captain.zoom.captainMeetingAttendanceRate * 100)}%`,
+      captain.zoom?.workingGroupParticipations ?? 0,
+      captain.zoom?.captainSupportInteractions ?? 0,
+      captain.mailbox?.total ?? 0,
+      captain.dashboard?.lastSeenAt || '',
+      captain.resident_id || '',
+      captain.phone || '',
+    ]);
+    const csv = [headers, ...rows]
+      .map((row) => row.map(csvEscape).join(','))
+      .join('\n');
+    downloadTextFile(`captains-${new Date().toISOString().slice(0, 10)}.csv`, csv);
+    pushToast(`Exported ${rows.length} captain${rows.length === 1 ? '' : 's'} to CSV.`, 'success');
+  };
+
   if (loading && !data) {
     return (
       <div className="captain-loading">
@@ -517,24 +714,24 @@ function CaptainDirectory() {
               Gmail: {data.summary.emailMatched || 0} matched events
             </span>
           )}
-          <button
-            onClick={syncRoster}
-            disabled={syncing || syncingDashboard || syncingGmail}
-          >
-            {syncing ? 'Synchronizing…' : 'Sync Airtable'}
-          </button>
-          <button
-            onClick={syncDashboard}
-            disabled={syncing || syncingDashboard || syncingGmail}
-          >
-            {syncingDashboard ? 'Syncing dashboard…' : 'Sync Dashboard Access'}
-          </button>
-          <button
-            onClick={syncGmail}
-            disabled={syncing || syncingDashboard || syncingGmail}
-          >
-            {syncingGmail ? 'Syncing Gmail…' : 'Sync Gmail'}
-          </button>
+          <div className="roster-sync-buttons">
+            <button
+              className="sync-all-button"
+              onClick={syncAll}
+              disabled={anySyncing}
+            >
+              {anySyncing ? 'Syncing…' : 'Sync all sources'}
+            </button>
+            <button onClick={syncRoster} disabled={anySyncing}>
+              {syncing ? 'Airtable…' : 'Airtable'}
+            </button>
+            <button onClick={syncDashboard} disabled={anySyncing}>
+              {syncingDashboard ? 'Dashboard…' : 'Dashboard'}
+            </button>
+            <button onClick={syncGmail} disabled={anySyncing}>
+              {syncingGmail ? 'Gmail…' : 'Gmail'}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -613,6 +810,14 @@ function CaptainDirectory() {
               <div className="captain-result-count">
                 {filteredCaptains.length} of {data.summary.captains}
               </div>
+              <button
+                className="captain-export-button"
+                onClick={exportCaptains}
+                disabled={!filteredCaptains.length}
+                title="Download the filtered captains as a CSV"
+              >
+                Export CSV
+              </button>
             </div>
 
             <div className="captain-table-header">
@@ -1009,6 +1214,7 @@ function MeetingReviewRow({
 }
 
 function ReviewWorkspace() {
+  const pushToast = useToast();
   const [data, setData] = useState(null);
   const [tab, setTab] = useState('identities');
   const [loading, setLoading] = useState(true);
@@ -1049,13 +1255,16 @@ function ReviewWorkspace() {
       if (typeof onSaved === 'function') onSaved(body);
       if (body.rematchPending) {
         setPendingRematchCount(count => count + 1);
+        pushToast('Decision saved. Rematch when your batch is done.', 'success');
       } else {
         await loadReviewData();
         window.dispatchEvent(new Event('engagement-data-updated'));
+        pushToast('Decision saved and applied.', 'success');
       }
       return body;
     } catch (e) {
       setError(e.message);
+      pushToast(e.message, 'error');
       return null;
     } finally {
       setBusyKey('');
@@ -1177,8 +1386,10 @@ function ReviewWorkspace() {
       setPendingRematchCount(0);
       await loadReviewData();
       window.dispatchEvent(new Event('engagement-data-updated'));
+      pushToast('Rematch complete. Captain signals updated.', 'success');
     } catch (e) {
       setError(e.message);
+      pushToast(e.message, 'error');
     } finally {
       setBusyKey('');
     }
@@ -1417,7 +1628,7 @@ function TrendsTab({ sessions, volunteers }) {
               </span>
             </div>
           </div>
-          <div style={{ fontSize: 13, color: '#2a3d4d' }}>
+          <div style={{ fontSize: 13, color: '#5b7482' }}>
             Based on last 2 complete months
           </div>
         </div>
@@ -1427,7 +1638,7 @@ function TrendsTab({ sessions, volunteers }) {
       {card('Sessions per Month', (
         <>
           <BarChart data={monthly} valueKey="sessions" color="#0077b6" height={110} />
-          <div style={{ fontSize: 11, color: '#2a3d4d', marginTop: 6 }}>
+          <div style={{ fontSize: 11, color: '#5b7482', marginTop: 6 }}>
             {monthly.length} months of data · {sessions.length} total sessions
           </div>
         </>
@@ -1437,7 +1648,7 @@ function TrendsTab({ sessions, volunteers }) {
       {card('Avg Attendees per Session', (
         <>
           <BarChart data={monthly} valueKey="avgAttendees" color="#00c2a8" height={110} />
-          <div style={{ fontSize: 11, color: '#2a3d4d', marginTop: 6 }}>
+          <div style={{ fontSize: 11, color: '#5b7482', marginTop: 6 }}>
             Unique attendees per session, averaged by month
           </div>
         </>
@@ -1447,7 +1658,7 @@ function TrendsTab({ sessions, volunteers }) {
       {card('Unique Participants per Month', (
         <>
           <BarChart data={monthly} valueKey="uniqueAttendees" color="#7c5cbf" height={110} />
-          <div style={{ fontSize: 11, color: '#2a3d4d', marginTop: 6 }}>
+          <div style={{ fontSize: 11, color: '#5b7482', marginTop: 6 }}>
             Distinct people who appeared at least once that month
           </div>
         </>
@@ -1465,7 +1676,7 @@ function TrendsTab({ sessions, volunteers }) {
               }}>
                 <div>
                   <div style={{ fontSize: 13, color: '#c8dce8' }}>{v.name}</div>
-                  <div style={{ fontSize: 11, color: '#2a3d4d' }}>{v.email || 'no email'}</div>
+                  <div style={{ fontSize: 11, color: '#5b7482' }}>{v.email || 'no email'}</div>
                 </div>
                 <div style={{ textAlign: 'right' }}>
                   <div style={{ fontSize: 13, color: '#00c2a8', fontFamily: "'DM Mono', monospace", fontWeight: 600 }}>
@@ -1475,7 +1686,7 @@ function TrendsTab({ sessions, volunteers }) {
                 </div>
               </div>
             ))}
-            {!insights?.stars.length && <div style={{ color: '#2a3d4d', fontSize: 13 }}>No highly frequent Zoom identities yet.</div>}
+            {!insights?.stars.length && <div style={{ color: '#5b7482', fontSize: 13 }}>No highly frequent Zoom identities yet.</div>}
           </>
         ))}
 
@@ -1494,7 +1705,7 @@ function TrendsTab({ sessions, volunteers }) {
                 }}>
                   <div>
                     <div style={{ fontSize: 13, color: '#c8dce8' }}>{v.name}</div>
-                    <div style={{ fontSize: 11, color: '#2a3d4d' }}>{v.email || 'no email'}</div>
+                    <div style={{ fontSize: 11, color: '#5b7482' }}>{v.email || 'no email'}</div>
                   </div>
                   <div style={{ textAlign: 'right' }}>
                     <div style={{ fontSize: 12, color: '#e05252', fontFamily: "'DM Mono', monospace" }}>
@@ -1512,7 +1723,7 @@ function TrendsTab({ sessions, volunteers }) {
         {card('New Faces (last 60 days)', (
           <>
             {insights?.newFaces.length === 0 && (
-              <div style={{ color: '#2a3d4d', fontSize: 13 }}>No new Zoom identities in the last 60 days.</div>
+              <div style={{ color: '#5b7482', fontSize: 13 }}>No new Zoom identities in the last 60 days.</div>
             )}
             {insights?.newFaces.map((v) => (
               <div key={v.email || v.name} style={{
@@ -1521,7 +1732,7 @@ function TrendsTab({ sessions, volunteers }) {
               }}>
                 <div>
                   <div style={{ fontSize: 13, color: '#c8dce8' }}>{v.name}</div>
-                  <div style={{ fontSize: 11, color: '#2a3d4d' }}>{v.email || 'no email'}</div>
+                  <div style={{ fontSize: 11, color: '#5b7482' }}>{v.email || 'no email'}</div>
                 </div>
                 <div style={{ textAlign: 'right' }}>
                   <div style={{ fontSize: 12, color: '#f0b429', fontFamily: "'DM Mono', monospace" }}>
@@ -1542,6 +1753,7 @@ function TrendsTab({ sessions, volunteers }) {
 // ─── MAIN PAGE ─────────────────────────────────────────────────────────────────
 
 export default function Home() {
+  const pushToast = useToast();
   const today = new Date().toISOString().slice(0, 10);
   const threeMonthsAgo = new Date();
   threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
@@ -1688,12 +1900,17 @@ export default function Home() {
       setStatusMsg(
         `Saved ${sheetResult.attendanceRecords} attendance records; ${sheetResult.reviewsNeeded} need identity review.`
       );
+      pushToast(
+        `Pulled ${enriched.length} sessions · ${sheetResult.reviewsNeeded} need identity review.`,
+        'success'
+      );
     } catch (e) {
       setError(e.message || 'Something went wrong.');
+      pushToast(e.message || 'Zoom pull failed.', 'error');
     } finally {
       setLoading(false);
     }
-  }, [fromDate, toDate, topicFilter, sessions]);
+  }, [fromDate, toDate, topicFilter, sessions, pushToast]);
 
   // ── Import CSVs to library ───────────────────────────────────────────────────
 
@@ -1708,18 +1925,21 @@ export default function Home() {
       });
       if (parsed.length === 0) {
         setError('No sessions parsed from the uploaded files. Check the file format.');
+        pushToast('No sessions parsed from those files.', 'error');
         return;
       }
       const merged = applyAndSave(parsed);
       await storeZoomSessions(merged);
       setCsvFiles([]);
+      pushToast(`Imported ${parsed.length} sessions from CSV.`, 'success');
     } catch (e) {
       setError(e.message || 'CSV import failed.');
+      pushToast(e.message || 'CSV import failed.', 'error');
     } finally {
       setImportingCSVs(false);
       setCsvProgress(null);
     }
-  }, [csvFiles, sessions]);
+  }, [csvFiles, sessions, pushToast]);
 
   // ── Filtered / sorted volunteer list ────────────────────────────────────────
 
@@ -1766,6 +1986,11 @@ export default function Home() {
 
   const TABS = ['sessions', 'volunteers', 'trends'];
 
+  const scrollToSection = (id) => {
+    const el = typeof document !== 'undefined' && document.getElementById(id);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   return (
     <>
       <Head>
@@ -1776,39 +2001,39 @@ export default function Home() {
       <div style={{ minHeight: '100vh', background: '#0a1520', paddingBottom: 80 }}>
 
         {/* Header */}
-        <div style={{
-          borderBottom: '1px solid #1a2e3a', padding: '18px 40px',
-          display: 'flex', alignItems: 'center', gap: 14,
-          background: '#0d1e2b', position: 'sticky', top: 0, zIndex: 10,
-        }}>
-          <div style={{
-            width: 34, height: 34, borderRadius: 8,
-            background: 'linear-gradient(135deg, #00c2a8, #0077b6)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 16,
-          }}>
-            📡
+        <header className="app-header">
+          <div className="app-logo" aria-hidden="true">📡</div>
+          <div className="app-brand">
+            <div className="app-brand-title">Volunteer Engagement Analyzer</div>
+            <div className="app-brand-sub">Keep Altadena Together · Captain Intelligence</div>
           </div>
-          <div>
-            <div style={{ fontWeight: 600, fontSize: 15, color: '#e8f4f0' }}>
-              Volunteer Engagement Analyzer
-            </div>
-            <div style={{ fontSize: 11, color: '#556677' }}>
-              Keep Altadena Together · Captain Intelligence
-            </div>
-          </div>
+
+          <nav className="app-nav" aria-label="Jump to section">
+            <button type="button" onClick={() => scrollToSection('directory')}>
+              Captains
+            </button>
+            <button type="button" onClick={() => scrollToSection('methodology')}>
+              How scoring works
+            </button>
+            <button type="button" onClick={() => scrollToSection('review')}>
+              Review
+            </button>
+            <button type="button" onClick={() => scrollToSection('data-sources')}>
+              Data &amp; diagnostics
+            </button>
+          </nav>
 
           {/* Library status in header */}
           {libraryMeta && (
-            <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 12 }}>
-              <div style={{ textAlign: 'right' }}>
-                <div style={{ fontSize: 11, color: '#00c2a8' }}>
+            <div className="library-status">
+              <div className="library-status-text">
+                <div className="library-status-count">
                   Library: {libraryMeta.sessionCount} sessions saved
                 </div>
-                <div style={{ fontSize: 10, color: '#2a4d3a' }}>
-                  {libraryMeta.dateRange}
-                </div>
+                <div className="library-status-range">{libraryMeta.dateRange}</div>
               </div>
               <button
+                className="library-clear-button"
                 onClick={() => {
                   if (confirm('Clear all saved data from this browser? This cannot be undone.')) {
                     clearLibrary();
@@ -1818,22 +2043,37 @@ export default function Home() {
                     setLibraryMeta(null);
                   }
                 }}
-                style={{
-                  background: 'none', border: '1px solid #2a1a1a', borderRadius: 6,
-                  padding: '4px 10px', color: '#553333', fontSize: 11, cursor: 'pointer',
-                }}
               >
                 Clear Library
               </button>
             </div>
           )}
-        </div>
+        </header>
 
         <div style={{ maxWidth: 1140, margin: '0 auto', padding: '32px 24px' }}>
 
-          <CaptainDirectory />
+          <div id="directory" className="app-section-anchor">
+            <CaptainDirectory />
+          </div>
 
-          <ReviewWorkspace />
+          <div id="methodology" className="app-section-anchor">
+            <ScoringMethodology />
+          </div>
+
+          <div id="review" className="app-section-anchor">
+            <ReviewWorkspace />
+          </div>
+
+          <div id="data-sources" className="app-section-anchor">
+          <div className="data-sources-heading">
+            <div className="section-kicker">Data sources &amp; diagnostics</div>
+            <h2>Ingestion &amp; raw Zoom explorer</h2>
+            <p>
+              Pull or import Zoom activity here. The frequency tiers and charts below
+              describe <strong>raw Zoom identities</strong> only — they are not the
+              canonical captain engagement rating shown in the directory above.
+            </p>
+          </div>
 
           {/* Setup Panel */}
           <div style={{
@@ -1864,7 +2104,7 @@ export default function Home() {
                   onBlur={e => e.target.style.borderColor = '#1e3040'} />
               </div>
               <div>
-                <label style={labelStyle}>Topic Filter <span style={{ color: '#2a3d4d' }}>(optional — partial match)</span></label>
+                <label style={labelStyle}>Topic Filter <span style={{ color: '#5b7482' }}>(optional — partial match)</span></label>
                 <input type="text" value={topicFilter} onChange={e => setTopicFilter(e.target.value)}
                   placeholder="e.g. Captain Sync, Zone Meeting…"
                   style={inputStyle}
@@ -1908,7 +2148,7 @@ export default function Home() {
             <div style={{ marginTop: 24, paddingTop: 24, borderTop: '1px solid #1a2e3a' }}>
               <div style={{ fontSize: 11, color: '#556677', textTransform: 'uppercase', letterSpacing: '0.1em', marginBottom: 10 }}>
                 Import Historical CSVs to Library
-                <span style={{ color: '#2a3d4d', textTransform: 'none', letterSpacing: 0, marginLeft: 8 }}>
+                <span style={{ color: '#5b7482', textTransform: 'none', letterSpacing: 0, marginLeft: 8 }}>
                   — merge into saved library without re-fetching API
                 </span>
               </div>
@@ -2081,7 +2321,7 @@ export default function Home() {
                   <div style={{
                     display: 'grid',
                     gridTemplateColumns: '2fr 1.8fr 90px 90px 90px 100px 80px',
-                    padding: '8px 20px', fontSize: 10, color: '#2a3d4d',
+                    padding: '8px 20px', fontSize: 10, color: '#5b7482',
                     textTransform: 'uppercase', letterSpacing: '0.08em',
                     borderBottom: '1px solid #1a2e3a',
                   }}>
@@ -2132,7 +2372,7 @@ export default function Home() {
                   ))}
 
                   {filteredVolunteers.length === 0 && (
-                    <div style={{ padding: 40, textAlign: 'center', color: '#2a3d4d', fontSize: 13 }}>
+                    <div style={{ padding: 40, textAlign: 'center', color: '#5b7482', fontSize: 13 }}>
                       No Zoom identities match this filter.
                     </div>
                   )}
@@ -2150,7 +2390,7 @@ export default function Home() {
                         </span>
                       </summary>
                       <div style={{ padding: '0 20px 16px' }}>
-                        <div style={{ fontSize: 11, color: '#2a3d4d', marginBottom: 10 }}>
+                        <div style={{ fontSize: 11, color: '#5b7482', marginBottom: 10 }}>
                           These participants joined with a phone number or generic device name. They are not counted in any engagement metrics.
                         </div>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
@@ -2182,13 +2422,14 @@ export default function Home() {
           {!stats && !loading && (
             <div style={{
               textAlign: 'center', padding: '60px 40px',
-              color: '#2a3d4d', fontSize: 14,
+              color: '#5b7482', fontSize: 14,
             }}>
               <div style={{ fontSize: 32, marginBottom: 12, opacity: 0.4 }}>📊</div>
               Pull live data from Zoom above, or import historical CSVs to get started.
             </div>
           )}
 
+          </div>
         </div>
       </div>
     </>
